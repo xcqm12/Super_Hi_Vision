@@ -1,6 +1,9 @@
 # Super Hi Vision Changelog
 
-## Unreleased - Audio electrical hum and hiss reduction
+## Version 1.5.32 (2026-12-07)
+
+### 修复：录制完成后合成视频有电流声
+
 
 - 新增 50/60 Hz 工频陷波选项（自然 / 强力档），针对基频和前两阶谐波做窄带衰减，保留人声低频
 - 保存前不再对整段音频做最高 8 倍的峰值增益；移除可能抬高安静片段底噪的 `loudnorm`，处理后补偿增益限制为最多 3 dB
