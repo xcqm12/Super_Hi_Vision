@@ -65,6 +65,8 @@ jobs:
         run: |
           python tools\ci_preflight.py
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          python tools\verify_audio_processing.py --ffmpeg ffmpeg\ffmpeg.exe --require-ffmpeg
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Build EXE with PyInstaller
         shell: pwsh

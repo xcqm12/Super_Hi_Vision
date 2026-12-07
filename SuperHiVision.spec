@@ -109,7 +109,7 @@ a = Analysis(
     hiddenimports=[
         'cv2', 'PIL', 'numpy', 'pyaudio', 'wave', 'struct', 'math',
         'PyQt5', 'PyQt5.QtCore', 'PyQt5.QtGui', 'PyQt5.QtWidgets',
-        'pynput', 'pynput.keyboard', 'pynput.mouse',
+        'pynput', 'pynput.keyboard', 'pynput.mouse', 'audio_processing',
     ],
     hookspath=[],
     hooksconfig={},

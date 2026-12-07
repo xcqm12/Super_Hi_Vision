@@ -276,6 +276,11 @@ import pyaudio
 import wave
 import shutil
 import urllib.request
+from audio_processing import (
+    build_audio_filter_variants,
+    build_denoise_filter_chain,
+    compute_makeup_gain_db,
+)
 
 # ==================== 全局热键（pynput，可选依赖） ====================
 # 热键监听在后台线程运行，通过 pyqtSignal 回到主线程，保证线程安全
@@ -563,7 +568,18 @@ class LanguageManager:
                 'denoise_light': '轻度',
                 'denoise_medium': '中度',
                 'denoise_strong': '强力',
-                'denoise_hint': '降噪在保存时统一处理（highpass + afftdn），不增加录制时的 CPU 负担；左端关闭，越往右压得越狠（环境噪声大可拉到 70% 以上）',
+                'denoise_hint': '保存时处理宽带底噪；工频电流嗡声请另选 50/60 Hz 档。左端关闭，越往右压得越狠。',
+                'powerline_filter': '工频电流声：',
+                'powerline_off': '关闭',
+                'powerline_50_natural': '50 Hz 自然',
+                'powerline_50_strong': '50 Hz 强力',
+                'powerline_60_natural': '60 Hz 自然',
+                'powerline_60_strong': '60 Hz 强力',
+                'powerline_hint': '适用于稳定的低频电流嗡声；自然档保留更多低频，强力档削弱更深。高频嘶声请调节降噪强度。',
+                'test_raw_prompt': '已播放本次录制的原始麦克风样本。是否播放同一段音频经过当前保存滤镜后的版本进行对比？',
+                'play_filtered_error': '无法生成滤镜试听：{0}',
+                'test_preview_complete': '已依次播放原始麦克风样本和同一段录音的滤镜处理版，请比较电流声与人声听感。',
+                'test_raw_only_complete': '已播放原始麦克风样本。如果样本里已有电流声，噪声来自麦克风或输入链路；可启用工频滤波后再比较。',
                 'minimize_to_tray': '关闭窗口时最小化到托盘（后台继续运行）',
                 'show_window': '显示主窗口',
                 'quit_app': '退出',
@@ -625,7 +641,18 @@ class LanguageManager:
                 'denoise_light': 'Light',
                 'denoise_medium': 'Medium',
                 'denoise_strong': 'Strong',
-                'denoise_hint': 'Denoise is applied while saving (highpass + afftdn), no extra CPU load while recording; leftmost = off, further right removes more (use 70%+ in noisy rooms)',
+                'denoise_hint': 'Broadband noise is filtered while saving. Select a separate 50/60 Hz option for electrical hum. Leftmost = off; higher values reduce more noise.',
+                'powerline_filter': 'Mains hum filter:',
+                'powerline_off': 'Off',
+                'powerline_50_natural': '50 Hz natural',
+                'powerline_50_strong': '50 Hz strong',
+                'powerline_60_natural': '60 Hz natural',
+                'powerline_60_strong': '60 Hz strong',
+                'powerline_hint': 'For steady low-frequency electrical hum. Natural keeps more bass; strong cuts deeper. Use denoise strength for broadband hiss.',
+                'test_raw_prompt': 'The raw microphone sample has played. Play the same recording with the current save filters for comparison?',
+                'play_filtered_error': 'Could not prepare filtered preview: {0}',
+                'test_preview_complete': 'Played the raw microphone sample and the filtered version of the same sample. Listen for the change in hum and voice quality.',
+                'test_raw_only_complete': 'Played the raw microphone sample. If hum is already audible, it comes from the microphone or input path; enable a mains filter and compare again.',
                 'minimize_to_tray': 'Minimize to tray on close (keep running in background)',
                 'show_window': 'Show Window',
                 'quit_app': 'Quit',
@@ -666,37 +693,6 @@ class LanguageManager:
     def get_text(self, key):
         """获取翻译文本"""
         return self.translations.get(self.current_language, {}).get(key, key)
-
-# ==================== 音频增益处理 ====================
-def _boost_audio_gain(frame_data, target_peak=0.5, max_gain=8.0):
-    """对 16-bit PCM 音频数据做自动增益放大，解决麦克风录音音量过低的问题。
-
-    根据整段数据的峰值计算统一增益（避免逐帧增益导致的音量波动），
-    并做削波保护（clip）。输入为静音时不做任何处理。
-
-    参数:
-        frame_data: bytes，int16 小端 PCM 原始数据
-        target_peak: 目标峰值（0~1），默认 0.5
-        max_gain: 最大增益倍数，防止将底噪放大得过响
-
-    返回:
-        放大后的原始字节数据（int16 小端）
-    """
-    try:
-        samples = np.frombuffer(frame_data, dtype=np.int16).astype(np.float32)
-        if samples.size == 0:
-            return frame_data
-        peak = float(np.max(np.abs(samples))) / 32768.0
-        if peak <= 0.0001:
-            return frame_data  # 静音或接近静音，不放大
-        gain = min(target_peak / peak, max_gain)
-        if gain <= 1.0:
-            return frame_data  # 音量已足够，无需放大
-        samples *= gain
-        np.clip(samples, -32768, 32767, out=samples)
-        return samples.astype(np.int16).tobytes()
-    except Exception:
-        return frame_data
 
 # ==================== 音频录制线程 ====================
 class AudioRecorderThread(QThread):
@@ -1135,6 +1131,8 @@ class ScreenRecorderApp(QMainWindow):
         self.audio_recorder = None
         self.audio_frames = []
         self.audio_enabled = False
+        self._audio_filter_used = None
+        self._audio_filter_fallback = False
         # 音视频合并失败时的现场：真实原因 + 音频另存路径（不丢音频）
         self._audio_merge_error = None
         self._audio_sidecar = None
@@ -1167,6 +1165,7 @@ class ScreenRecorderApp(QMainWindow):
         # 音频降噪：保存时由 FFmpeg 统一处理（不拖累录制时的 CPU）
         # 强度 0-100（0 = 关闭降噪）；默认 40 约等于 1.5.21 的固定参数（nr≈13 / nf≈-32）
         self.denoise_strength = 40
+        self.powerline_filter_mode = '50hz_natural'
         # 关闭窗口时最小化到托盘（后台保活）
         self.minimize_to_tray = True
         self._force_quit = False
@@ -1240,6 +1239,10 @@ class ScreenRecorderApp(QMainWindow):
                 elif 'denoise' in saved:
                     # 兼容 1.5.21 及更早的布尔开关：开 = 中度（40），关 = 关闭（0）
                     self.denoise_strength = 40 if bool(saved['denoise']) else 0
+                if 'powerline_filter_mode' in saved:
+                    mode = str(saved['powerline_filter_mode'])
+                    if mode in ('off', '50hz_natural', '50hz_strong', '60hz_natural', '60hz_strong'):
+                        self.powerline_filter_mode = mode
                 if 'minimize_to_tray' in saved:
                     self.minimize_to_tray = bool(saved['minimize_to_tray'])
         except Exception:
@@ -1252,26 +1255,15 @@ class ScreenRecorderApp(QMainWindow):
                 json.dump({
                     'denoise_strength': int(self.denoise_strength),
                     'denoise': bool(int(self.denoise_strength) > 0),   # 兼容旧版本读取
+                    'powerline_filter_mode': self.powerline_filter_mode,
                     'minimize_to_tray': bool(self.minimize_to_tray),
                 }, f, indent=2)
         except Exception:
             pass
 
     def _denoise_filter_chain(self):
-        """按降噪强度(0-100)生成 FFmpeg 滤波链；0 = 关闭降噪返回空列表。
-
-        映射（ffmpeg 实测：nf 越接近 -20、nr 越大，压掉的底噪越多）：
-          nr = 6 ~ 24，nf = -40 ~ -20 dB；强度 40 ≈ nr 13 / nf -32（≈1.5.21 的固定值）
-        """
-        try:
-            s = max(0, min(100, int(self.denoise_strength)))
-        except (TypeError, ValueError):
-            s = 0
-        if s <= 0:
-            return []
-        nr = round(6 + (s - 1) * 18.0 / 99.0, 1)
-        nf = int(round(-40 + (s - 1) * 20.0 / 99.0))
-        return ['highpass=f=80', f'afftdn=nr={nr}:nf={nf}']
+        """按降噪强度生成宽带噪声处理链。"""
+        return build_denoise_filter_chain(self.denoise_strength)
 
     def init_audio_devices(self):
         """初始化音频设备（优先选择系统默认输入设备）"""
@@ -1632,6 +1624,30 @@ class ScreenRecorderApp(QMainWindow):
         denoise_hint.setStyleSheet(f"color: {self.theme_manager.get_theme()['text_light']}; font-size: 11px;")
         audio_layout.addWidget(denoise_hint)
 
+        powerline_row = QHBoxLayout()
+        powerline_row.addWidget(QLabel(self.language_manager.get_text('powerline_filter')))
+        self.powerline_filter_combo = QComboBox()
+        self._powerline_modes = [
+            ('powerline_off', 'off'),
+            ('powerline_50_natural', '50hz_natural'),
+            ('powerline_50_strong', '50hz_strong'),
+            ('powerline_60_natural', '60hz_natural'),
+            ('powerline_60_strong', '60hz_strong'),
+        ]
+        for text_key, value in self._powerline_modes:
+            self.powerline_filter_combo.addItem(self.language_manager.get_text(text_key), value)
+        selected = self.powerline_filter_combo.findData(self.powerline_filter_mode)
+        self.powerline_filter_combo.setCurrentIndex(max(0, selected))
+        self.powerline_filter_combo.currentIndexChanged.connect(self.on_powerline_filter_changed)
+        powerline_row.addWidget(self.powerline_filter_combo)
+        powerline_row.addStretch()
+        audio_layout.addLayout(powerline_row)
+
+        powerline_hint = QLabel(self.language_manager.get_text('powerline_hint'))
+        powerline_hint.setWordWrap(True)
+        powerline_hint.setStyleSheet(f"color: {self.theme_manager.get_theme()['text_light']}; font-size: 11px;")
+        audio_layout.addWidget(powerline_hint)
+
         audio_group.setLayout(audio_layout)
         layout.addWidget(audio_group)
 
@@ -1758,6 +1774,13 @@ class ScreenRecorderApp(QMainWindow):
         self.denoise_strength = int(value)
         self._refresh_denoise_label()
         self.save_settings()
+
+    def on_powerline_filter_changed(self, index):
+        """保存工频陷波模式。"""
+        mode = self.powerline_filter_combo.itemData(index)
+        if mode in ('off', '50hz_natural', '50hz_strong', '60hz_natural', '60hz_strong'):
+            self.powerline_filter_mode = mode
+            self.save_settings()
 
     def _refresh_denoise_label(self):
         """刷新降噪强度文字（关闭 / 轻度 / 中度 / 强力 + 百分比）"""
@@ -1902,8 +1925,49 @@ class ScreenRecorderApp(QMainWindow):
         shutil.rmtree(self.temp_dir, ignore_errors=True)
         QApplication.quit()
 
+    @staticmethod
+    def _play_wav(path):
+        try:
+            import winsound
+            winsound.PlaySound(path, winsound.SND_FILENAME)
+        except Exception:
+            os.startfile(path)
+
+    def _write_filtered_test_wav(self, raw_audio_data, output_path, sample_rate, channels):
+        ffmpeg = self._find_ffmpeg()
+        if not ffmpeg:
+            raise RuntimeError('未找到 FFmpeg，无法试听处理后的音频')
+
+        filter_variants = build_audio_filter_variants(
+            self.denoise_strength,
+            self.powerline_filter_mode,
+            compute_makeup_gain_db(raw_audio_data),
+        )
+        raw_path = os.path.join(self.temp_dir, 'audio_test_filter_input.wav')
+        with wave.open(raw_path, 'wb') as wf:
+            wf.setnchannels(channels)
+            wf.setsampwidth(2)
+            wf.setframerate(sample_rate)
+            wf.writeframes(raw_audio_data)
+
+        last_error = ''
+        if os.path.exists(output_path):
+            os.remove(output_path)
+        for _, audio_filter in filter_variants:
+            cmd = [ffmpeg, '-y', '-i', raw_path, '-map', '0:a:0', '-c:a', 'pcm_s16le']
+            if audio_filter:
+                cmd += ['-af', audio_filter]
+            cmd.append(output_path)
+            result = subprocess.run(
+                cmd, capture_output=True, text=True,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if result.returncode == 0 and os.path.exists(output_path) and os.path.getsize(output_path) > 44:
+                return
+            last_error = (result.stderr or '')[-500:]
+        raise RuntimeError(last_error or '音频滤镜试听生成失败')
+
     def test_audio(self):
-        """测试音频：从所选设备录制约 3 秒并播放，验证音频设备是否可用"""
+        """录制并比较同一段麦克风原声与当前保存滤镜效果。"""
         device_index = self.audio_device_combo.currentData()
         if device_index is None or device_index < 0:
             QMessageBox.warning(self, "测试失败", "没有可用的音频输入设备，请检查麦克风设置。")
@@ -1917,7 +1981,7 @@ class ScreenRecorderApp(QMainWindow):
                 dev_info = {}
 
             max_channels = int(dev_info.get('maxInputChannels', 1) or 1)
-            channels = min(max_channels, 2)
+            channels = max(1, min(max_channels, 2))
             rate = int(dev_info.get('defaultSampleRate', 44100) or 44100)
 
             stream = p.open(
@@ -1937,29 +2001,41 @@ class ScreenRecorderApp(QMainWindow):
             stream.close()
             p.terminate()
 
-            test_path = os.path.join(self.temp_dir, "audio_test.wav")
-            # 自动增益放大，解决麦克风录音音量过低、测试播放听不清的问题
-            audio_data = _boost_audio_gain(b''.join(frames))
-            with wave.open(test_path, 'wb') as wf:
+            raw_audio_data = b''.join(frames)
+            raw_path = os.path.join(self.temp_dir, "audio_test_raw.wav")
+            with wave.open(raw_path, 'wb') as wf:
                 wf.setnchannels(channels)
                 wf.setsampwidth(2)
                 wf.setframerate(rate)
-                wf.writeframes(audio_data)
+                wf.writeframes(raw_audio_data)
 
-            # 播放测试音频
-            try:
-                import winsound
-                winsound.PlaySound(test_path, winsound.SND_FILENAME)
-            except Exception:
-                os.startfile(test_path)
+            self._play_wav(raw_path)
+            previewed_filtered = False
+            if QMessageBox.question(
+                    self, self.language_manager.get_text('test_audio'),
+                    self.language_manager.get_text('test_raw_prompt'),
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) == QMessageBox.Yes:
+                filtered_path = os.path.join(self.temp_dir, "audio_test_filtered.wav")
+                try:
+                    self._write_filtered_test_wav(raw_audio_data, filtered_path, rate, channels)
+                    self._play_wav(filtered_path)
+                    previewed_filtered = True
+                except Exception as e:
+                    QMessageBox.warning(
+                        self, self.language_manager.get_text('test_audio'),
+                        self.language_manager.get_text('play_filtered_error').format(e))
 
             device_name = dev_info.get('name', '未知设备')
+            preview_message = (
+                self.language_manager.get_text('test_preview_complete')
+                if previewed_filtered else self.language_manager.get_text('test_raw_only_complete')
+            )
             QMessageBox.information(
-                self, "测试成功",
-                f"音频录制测试成功！\n"
+                self, self.language_manager.get_text('test_audio'),
+                f"{self.language_manager.get_text('test_audio')}\n"
                 f"设备: {device_name}\n"
                 f"声道: {channels}  采样率: {rate}\n\n"
-                f"已录制约 3 秒并自动播放，请确认能否听到声音。"
+                f"{preview_message}"
             )
         except Exception as e:
             QMessageBox.critical(self, "测试失败", f"音频测试失败: {str(e)}")
@@ -2199,6 +2275,8 @@ class ScreenRecorderApp(QMainWindow):
         self.paused = False
         self.frame_count = 0
         self.audio_frames = []
+        self._audio_filter_used = None
+        self._audio_filter_fallback = False
         self._audio_merge_error = None
         self._audio_sidecar = None
         self.recording_start_time = time.time()
@@ -2604,9 +2682,12 @@ class ScreenRecorderApp(QMainWindow):
         else:
             # 静默完成：不弹窗，只在窗口内状态栏 + 托盘提示（「合成视频不弹窗」）
             file_name = os.path.basename(self.output_file) if self.output_file else ""
-            self.status_label.setText(f"✅ 已保存 {file_name}")
+            save_text = f"✅ 已保存 {file_name}"
+            if self._audio_filter_fallback:
+                save_text += f"（音频滤镜回退：{self._audio_filter_used}）"
+            self.status_label.setText(save_text)
             self.status_label.setStyleSheet(f"color: {self.theme_manager.get_theme()['success']};")
-            self._update_tray_tooltip(f"Super Hi Vision — 已保存 {file_name}")
+            self._update_tray_tooltip(f"Super Hi Vision — {save_text}")
             print(f"✅ 视频已保存: {self.output_file}")
 
     def on_audio_data(self, data):
@@ -2901,8 +2982,8 @@ class ScreenRecorderApp(QMainWindow):
                 channels = 1
                 sample_rate = 44100
 
-            # 自动增益放大（解决音量过低），再交由 FFmpeg loudnorm 归一化到标准响度
-            audio_data = _boost_audio_gain(b''.join(self.audio_frames))
+            # 保留采集到的 PCM 原样；在降噪之后最多补少量增益，避免先把底噪抬高。
+            audio_data = b''.join(self.audio_frames)
 
             # 候选路径：临时目录（可能被系统/安全软件的清理功能删掉——实测发生过，
             # 目录消失会让 open 直接 FileNotFoundError）→ 视频旁边 → 用户主目录。
@@ -3114,14 +3195,15 @@ class ScreenRecorderApp(QMainWindow):
             # MP4/MOV 加 faststart：把索引放到文件头，避免播放器打开即报错/卡顿
             faststart = ['-movflags', '+faststart'] if ext.lower() in ('.mp4', '.mov', '.m4v') else []
 
-            # 音频处理链：降噪（可选）→ 响度归一化（解决声音太小/听不见）→ apad 补静音。
-            # 逐级降级尝试（见下方 filter_variants），避免某个滤波器不可用就整段失败。
-            denoise_chain = self._denoise_filter_chain()
-            loudnorm_chain = ['loudnorm=I=-16:TP=-1.5:LRA=11', 'apad']
-            filter_variants = [('降噪+响度归一化', ','.join(denoise_chain + loudnorm_chain))]
-            if denoise_chain:
-                filter_variants.append(('无降噪+响度归一化', ','.join(loudnorm_chain)))
-            filter_variants.append(('不做音频处理', None))
+            # 先消除选定的工频嗡声/宽带底噪，再按需要做有限增益补偿。
+            # 不使用 loudnorm，避免在安静或噪声主导的录音中抬高残余底噪。
+            makeup_gain_db = compute_makeup_gain_db(b''.join(self.audio_frames))
+            filter_variants = build_audio_filter_variants(
+                self.denoise_strength,
+                self.powerline_filter_mode,
+                makeup_gain_db,
+                add_padding=True,
+            )
 
             # 视频优先流复制（无损、快速）；容器不支持该编码时回退重新编码
             video_attempts = [
@@ -3162,7 +3244,12 @@ class ScreenRecorderApp(QMainWindow):
                                 and os.path.getsize(temp_output) > 0):
                             merged = True
                             used_output = temp_output
+                            self._audio_filter_used = filter_label
+                            self._audio_filter_fallback = filter_label != filter_variants[0][0]
                             print(f"✅ 音视频合并成功（{label} / {filter_label}）")
+                            log_diagnostic(
+                                f"音频处理方式: {filter_label}; 降级={self._audio_filter_fallback}; "
+                                f"降噪强度={self.denoise_strength}; 工频档位={self.powerline_filter_mode}")
                             break
                         last_err = (result.stderr or '')[-500:]
                     if merged:
@@ -3217,7 +3304,12 @@ class ScreenRecorderApp(QMainWindow):
                             if proc.returncode == 0 and written > 0:
                                 merged = True
                                 used_output = primary_output
+                                self._audio_filter_used = filter_label
+                                self._audio_filter_fallback = filter_label != filter_variants[0][0]
                                 print(f"✅ 管道方式合并成功（{label} / {filter_label}）")
+                                log_diagnostic(
+                                    f"管道音频处理方式: {filter_label}; 降级={self._audio_filter_fallback}; "
+                                    f"降噪强度={self.denoise_strength}; 工频档位={self.powerline_filter_mode}")
                                 break
                             last_err = (err_text or '')[-500:]
                         except Exception as e:
