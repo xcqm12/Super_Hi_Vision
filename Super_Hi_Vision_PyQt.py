@@ -1289,9 +1289,22 @@ class ScreenRecorderApp(QMainWindow):
             for i in range(p.get_device_count()):
                 dev_info = p.get_device_info_by_index(i)
                 if dev_info.get('maxInputChannels', 0) > 0:
+                    # 对设备名称进行 UTF-8 编码处理，解决 Windows 中文设备名乱码问题
+                    dev_name = dev_info.get('name', f'Device {i}')
+                    if isinstance(dev_name, bytes):
+                        try:
+                            dev_name = dev_name.decode('utf-8', errors='replace')
+                        except Exception:
+                            dev_name = str(dev_name, encoding='gbk', errors='replace')
+                    elif isinstance(dev_name, str):
+                        # 确保字符串编码正确（从系统 API 获取的可能是错误编码的）
+                        try:
+                            dev_name = dev_name.encode('latin-1', errors='replace').decode('utf-8', errors='replace')
+                        except Exception:
+                            pass
                     self.audio_devices.append({
                         'index': i,
-                        'name': dev_info.get('name', f'Device {i}'),
+                        'name': dev_name,
                         'is_default': (i == default_input_index)
                     })
 
@@ -3119,6 +3132,8 @@ class ScreenRecorderApp(QMainWindow):
             def build_cmd(video_opts, audio_filter=None, output_path=None):
                 cmd = [ffmpeg_cmd_exe, '-y', '-i', self.output_file, '-i', temp_audio_file]
                 cmd += video_opts
+                # 显式映射视频流和音频流，确保音频不会被漏掉
+                cmd += ['-map', '0:v:0', '-map', '1:a:0']
                 cmd += ['-c:a', 'aac', '-b:a', '128k',
                         '-ar', str(sample_rate), '-ac', str(min(channels, 2))]
                 if audio_filter:
@@ -3167,6 +3182,8 @@ class ScreenRecorderApp(QMainWindow):
                         cmd = [ffmpeg_cmd_exe, '-y', '-i', self.output_file,
                                '-i', temp_audio_file]
                         cmd += video_opts
+                        # 显式映射视频流和音频流，确保音频不会被漏掉
+                        cmd += ['-map', '0:v:0', '-map', '1:a:0']
                         cmd += ['-c:a', 'aac', '-b:a', '128k',
                                 '-ar', str(sample_rate), '-ac', str(min(channels, 2))]
                         if audio_filter:
