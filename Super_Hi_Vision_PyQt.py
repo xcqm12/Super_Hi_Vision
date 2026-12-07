@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Super Hi Vision - 高级超高清屏幕录制工具 (PyQt5现代化版本)
-版本: 1.5.32
+版本: 1.5.33
 使用PyQt5构建现代化界面，保持原有录制逻辑不变
 支持中英文语言切换
 支持多主题切换
@@ -294,7 +294,7 @@ except Exception:
 # ==================== 版本和版权信息 ====================
 __author__ = "QLM Network Entertainment Technology Co., Ltd."
 __copyright__ = "Copyright 2019-2025, QLM Network Entertainment Technology Co., Ltd."
-__version__ = "1.5.32"
+__version__ = "1.5.33"
 __license__ = "MIT"
 __email__ = "qlm@qlm.org.cn"
 __website__ = "https://team.qlm.org.cn"
@@ -1281,19 +1281,34 @@ class ScreenRecorderApp(QMainWindow):
             for i in range(p.get_device_count()):
                 dev_info = p.get_device_info_by_index(i)
                 if dev_info.get('maxInputChannels', 0) > 0:
-                    # 对设备名称进行 UTF-8 编码处理，解决 Windows 中文设备名乱码问题
+                    # 对设备名称进行多编码解析，解决 Windows 设备名乱码问题
                     dev_name = dev_info.get('name', f'Device {i}')
+                    
                     if isinstance(dev_name, bytes):
-                        try:
-                            dev_name = dev_name.decode('utf-8', errors='replace')
-                        except Exception:
-                            dev_name = str(dev_name, encoding='gbk', errors='replace')
+                        # 尝试多种编码，优先级：UTF-8 > GBK > CP1252 > latin-1 > ascii
+                        decoded = None
+                        for encoding in ['utf-8', 'gbk', 'cp1252', 'latin-1', 'ascii']:
+                            try:
+                                decoded = dev_name.decode(encoding, errors='strict')
+                                break
+                            except (UnicodeDecodeError, LookupError):
+                                continue
+                        # 如果所有编码都失败，使用 ignore（丢弃无法解码的字节，而非替换为？）
+                        if decoded is None:
+                            decoded = dev_name.decode('utf-8', errors='ignore')
+                        dev_name = decoded
                     elif isinstance(dev_name, str):
-                        # 确保字符串编码正确（从系统 API 获取的可能是错误编码的）
+                        # 对字符串再进行编码安全性检查
                         try:
-                            dev_name = dev_name.encode('latin-1', errors='replace').decode('utf-8', errors='replace')
+                            # 尝试 utf-8 编码，如果失败说明已是正确的字符串
+                            dev_name.encode('utf-8')
                         except Exception:
-                            pass
+                            # 尝试从 latin-1 转换为 utf-8
+                            try:
+                                dev_name = dev_name.encode('latin-1', errors='ignore').decode('utf-8', errors='ignore')
+                            except Exception:
+                                pass
+                    
                     self.audio_devices.append({
                         'index': i,
                         'name': dev_name,
