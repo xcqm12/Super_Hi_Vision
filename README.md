@@ -41,7 +41,7 @@
 - **多主题支持**
   - 6种精美主题（深色/浅色/海洋/日落/森林/紫色）
 
-## 🩹 最新更新（v1.5.31）
+## 🩹 最新更新（v1.5.32）
 
 **修复：音频设备名称乱码、音视频合并后没声音**
 
@@ -55,7 +55,7 @@
   - 确保音频流在合并时不会被意外丢弃
   - 应用修复到常规输出和管道备用模式
 
-**电流声处理（本次维护更新）**：
+**修复：录制完成后合成视频有电流声**：
 
 - 音频设置新增工频档位：关闭、50 Hz 自然/强力、60 Hz 自然/强力，设置会保存
 - 针对工频基频及前两阶谐波使用窄带陷波；自然档约削弱 18 dB，强力档约 30 dB，尽量保留人声频段
@@ -165,7 +165,7 @@
 
 ```bash
 # 直接双击运行（无控制台窗口）
-SuperHiVision_v1.5.31.exe
+SuperHiVision_v1.5.32.exe
 ```
 
 #### 方式二：双击 VBS 启动器（自动选择 EXE / Python 源码）
@@ -177,7 +177,7 @@ SuperHiVision_Launcher.vbs
 
 启动器自动按以下优先级选择运行方式：
 
-1. 若同目录存在已打包的 `SuperHiVision_v1.5.31.exe` → 直接启动 EXE
+1. 若同目录存在已打包的 `SuperHiVision_v1.5.32.exe` → 直接启动 EXE
 2. 否则使用 `pythonw.exe`（无控制台）运行 `Super_Hi_Vision_PyQt.py` 源码
 3. 否则运行 `Super_Hi_Vision_App.pyw`（pythonw 启动器）
 4. 最后回退到 `python.exe` 运行源码
@@ -301,7 +301,7 @@ Super_Hi_Vision/
 │   ├── ffmpeg.exe
 │   ├── ffplay.exe
 │   └── ffprobe.exe
-└── SuperHiVision_v1.5.31.exe      # 打包后的可执行文件
+└── SuperHiVision_v1.5.32.exe      # 打包后的可执行文件
 ```
 
 ## 🛠️ 技术栈
