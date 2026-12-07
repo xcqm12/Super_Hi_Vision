@@ -132,6 +132,28 @@ jobs:
         run: |
           choco install nsis -y --no-progress
 
+      # 安装脚本中的 File 指令引用工作区根目录的 exe。版本从源码读取，避免
+      # 升级 __version__ 后漏改 installer.nsi，导致 EXE 已生成但 NSIS 找不到输入文件。
+      - name: Sync NSIS version from source
+        shell: pwsh
+        run: |
+          $match = Select-String -Path Super_Hi_Vision_PyQt.py -Pattern '__version__\s*=\s*"([^"]+)"' | Select-Object -First 1
+          if (-not $match) { Write-Error "无法从 Super_Hi_Vision_PyQt.py 读取 __version__"; exit 1 }
+          $version = $match.Matches[0].Groups[1].Value
+          $parts = $version.Split('.')
+          if ($parts.Count -ne 3 -or ($parts | Where-Object { $_ -notmatch '^\d+$' })) {
+            Write-Error "版本号必须是 x.y.z，实际为 $version"; exit 1
+          }
+          $nsi = Get-Content -Raw -Encoding utf8 installer.nsi
+          $nsi = [regex]::Replace($nsi, '(?m)^; Version: .+$', "; Version: $version")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONMAJOR \d+$', "!define VERSIONMAJOR $($parts[0])")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONMINOR \d+$', "!define VERSIONMINOR $($parts[1])")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONBUILD \d+$', "!define VERSIONBUILD $($parts[2])")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define EXEFILE "SuperHiVision_v[^"]+\.exe"$', ('!define EXEFILE "SuperHiVision_v{0}.exe"' -f $version))
+          [IO.File]::WriteAllText((Join-Path $PWD 'installer.nsi'), $nsi, [Text.UTF8Encoding]::new($false))
+          Write-Host "NSIS version synchronized to $version"
+          Select-String -Path installer.nsi -Pattern '^; Version:|^!define VERSION|^!define EXEFILE'
+
       # installer.nsi 中的 File 指令引用工作区根目录的 exe，需先从 dist 复制到根目录
       - name: Prepare NSIS input files
         shell: pwsh
@@ -170,12 +192,11 @@ jobs:
             ## Super Hi Vision ${{ github.ref_name }} 正式版
 
             ### 🆕 本次更新（${{ github.ref_name }}）
-            - 🔤 **修复 FFmpeg 路径显示成大写后缀（`ffmpeg.EXE`）**：程序按小写 `ffmpeg.exe` 查找，Windows 不区分大小写所以能命中，但回显的是磁盘上的原始拼写，于是状态栏显示 `.EXE`、下发给 FFmpeg 的命令行也带着大写；现在统一按规范小写回填，显示与调用都稳定
-            - 🧩 **顺手兼容文件名的各种写法**：`FFMPEG.EXE` / `Ffmpeg.Exe`，以及用户解压后自行改名成 `ffmpeg-n7.1-essentials.exe` 这类变体（同目录宽容匹配）；不再把 `ffplay.exe` 误当成 ffmpeg
-            - 🧪 **新增回归测试** `tools/verify_ffmpeg_case.py`：直接对源码里的真实方法做 8 项断言（大写/全大写/混合/正常/改名变体/缺失/无关 exe/坏文件），全部通过
-            - 🔐 **新增凭据泄漏检查** `tools/check_no_secrets.py`：打包前扫描会被提交的文件，命中凭据特征就失败
+            - 🔤 **修复音频设备名称乱码**：兼容 PyAudio 在 Windows 返回的 UTF-8 / GBK 设备名称，中文麦克风名称可正常显示
+            - 🔊 **修复音视频合并后无声音**：FFmpeg 合并命令显式映射视频流与音频流（`-map 0:v:0 -map 1:a:0`），常规输出和管道备用模式均覆盖
+            - 🧪 **保留既有 FFmpeg 兼容性与安全预检**：内置 FFmpeg、路径探测、凭据泄漏检查和可选代码签名均继续生效
+            - 🛠️ **修复安装包版本同步**：NSIS 在 CI 中自动从源码读取版本，避免 EXE 已生成但安装包仍引用旧文件名
             - 🪪 **发行者与代码签名**：exe / 安装包属性里发行者固定为 SevenZeroMeowTeam，并支持 CI 自动签名（配好 secrets 即生效，未配则自动跳过）
-            - 🎚️ 保留 1.5.23 的内置 FFmpeg、降噪强度滑杆、托盘保活、二次点击唤出窗口、静默合成与保存崩溃修复
 
             ### 📦 包含内容
             - **SuperHiVision_${{ github.ref_name }}.exe** — 单文件绿色版（内置 FFmpeg，拷到任意目录都能用）

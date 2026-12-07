@@ -244,7 +244,7 @@ if not check_and_install_pyqt5():
         "程序无法启动，PyQt5 依赖不可用！\n\n"
         "请确保已安装 Python 和 pip，然后运行：\n"
         "    pip install PyQt5\n\n"
-        "或直接使用已打包的 EXE 版本（SuperHiVision_v1.5.30.exe）。"
+        "或直接使用已打包的 EXE 版本（SuperHiVision_v1.5.31.exe）。"
     )
     sys.exit(1)
 
