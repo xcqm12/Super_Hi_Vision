@@ -41,8 +41,8 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           # PyInstaller 钉 6.22.2：6.22.3 在 PyQt5 钩子阶段会硬崩（无 traceback），本地/CI 均可复现
-          # opencv-python-headless：无 GUI 依赖的轻量版，适合 CI 环境；功能同 opencv-python，录制端使用 cv2 视频编码器
-          pip install "pyinstaller==6.22.2" PyQt5 opencv-python-headless pillow numpy pyaudio pynput
+          # opencv-python 钉 4.11.0.86：5.0 实测有「0 帧落盘为纯 0 字节文件」的回归，必须锁在已知可用版本
+          pip install "pyinstaller==6.22.2" PyQt5 "opencv-python==4.11.0.86" pillow numpy pyaudio pynput
 
       - name: Download FFmpeg (win64 static)
         shell: pwsh
@@ -146,12 +146,22 @@ jobs:
             Write-Error "版本号必须是 x.y.z，实际为 $version"; exit 1
           }
           $nsi = Get-Content -Raw -Encoding utf8 installer.nsi
-          $nsi = [regex]::Replace($nsi, '(?m)^; Version: .+$', "; Version: $version")
-          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONMAJOR \d+$', "!define VERSIONMAJOR $($parts[0])")
-          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONMINOR \d+$', "!define VERSIONMINOR $($parts[1])")
-          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONBUILD \d+$', "!define VERSIONBUILD $($parts[2])")
-          $nsi = [regex]::Replace($nsi, '(?m)^!define EXEFILE "SuperHiVision_v[^"]+\.exe"$', ('!define EXEFILE "SuperHiVision_v{0}.exe"' -f $version))
+          # \r?$：兼容 CRLF 行尾。此前用 \d+$ 锚点，CRLF 下 \r 挡在行尾导致
+          # 静默不替换，installer.nsi 残留旧版本号，NSIS 报 no files found 失败。
+          $nsi = [regex]::Replace($nsi, '(?m)^; Version: .+?\r?$', "; Version: $version")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONMAJOR \d+\r?$', "!define VERSIONMAJOR $($parts[0])")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONMINOR \d+\r?$', "!define VERSIONMINOR $($parts[1])")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define VERSIONBUILD \d+\r?$', "!define VERSIONBUILD $($parts[2])")
+          $nsi = [regex]::Replace($nsi, '(?m)^!define EXEFILE "SuperHiVision_v[^"]+\.exe"\r?$', ('!define EXEFILE "SuperHiVision_v{0}.exe"' -f $version))
           [IO.File]::WriteAllText((Join-Path $PWD 'installer.nsi'), $nsi, [Text.UTF8Encoding]::new($false))
+          # 同步后必须校验：EXEFILE 版本没跟上源码版本就让构建立刻失败，
+          # 而不是等 NSIS 才报「no files found」
+          $exeLine = Select-String -Path installer.nsi -Pattern '^!define EXEFILE "SuperHiVision_v([\d.]+)\.exe"' | Select-Object -First 1
+          $nsiVersion = if ($exeLine) { $exeLine.Matches[0].Groups[1].Value } else { '' }
+          if ($nsiVersion -ne $version) {
+            Write-Error "installer.nsi 版本同步失败：期望 SuperHiVision_v$version.exe，实际为 SuperHiVision_v$nsiVersion.exe"
+            exit 1
+          }
           Write-Host "NSIS version synchronized to $version"
           Select-String -Path installer.nsi -Pattern '^; Version:|^!define VERSION|^!define EXEFILE'
 
